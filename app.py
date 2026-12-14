@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-NexaDM Studio v2 — Sleek Obsidian Outreach Engine
-- Removes PeerFlood auto-kill & burst-breather locks: sends normal DMs smoothly with human typing simulation
-- Default 60s (1 min) gap per message (adjustable in Seconds or Minutes)
-- Picks up to 100 genuine non-bot, non-admin users per GC and auto-rotates across all selected GCs
-- Premium ultra-clean Obsidian SaaS UI (zero cartoon clutter, custom in-app toast feedback)
+NexaDM Studio v3 — 2-Stage Contact Sync + Outreach Engine
+- Dedicated Full-Screen Login Gate: shows clean Login Screen first; unlocks full Studio Workspace only after Telegram authorization
+- Two-Stage Execution Pipeline:
+  1. Stage 1 (Auto-Add to Contacts): Picks up to 100 genuine active users (excluding bots & admins) from selected GCs and adds each one to Telegram Contacts (`AddContactRequest`) with live queue tracking
+  2. Stage 2 (1-Minute Interval Messaging): Messages those added contacts sequentially with a 1-minute (configurable) interval and human typing indicator
+- Sleek glassmorphic studio UI matching the earlier channel forwarder aesthetic, zero browser alerts
 """
 
 import asyncio
@@ -19,6 +20,7 @@ from flask import Flask, jsonify, render_template_string, request
 
 from telethon import TelegramClient, errors
 from telethon.tl.functions.channels import GetParticipantsRequest
+from telethon.tl.functions.contacts import AddContactRequest
 from telethon.tl.types import (
     Channel,
     ChannelParticipantsAdmins,
@@ -34,7 +36,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", "./data")).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 SESSION_PATH = str(DATA_DIR / "dm_studio_session")
-DB_PATH = str(DATA_DIR / "dm_studio_v2.db")
+DB_PATH = str(DATA_DIR / "dm_studio_v3.db")
 
 app = Flask(__name__)
 
@@ -78,7 +80,8 @@ def init_db():
             username TEXT,
             first_name TEXT,
             source_gc TEXT,
-            status TEXT DEFAULT 'QUEUED',
+            contact_added INTEGER DEFAULT 0,
+            status TEXT DEFAULT 'PICKED',
             detail TEXT DEFAULT ''
         )
         """
@@ -123,33 +126,47 @@ def db_add_queue_batch(source_gc: str, users: list[dict]):
     c = conn.cursor()
     for u in users:
         c.execute(
-            "INSERT INTO campaign_queue (user_id, username, first_name, source_gc, status, detail) VALUES (?, ?, ?, ?, 'QUEUED', 'Waiting')",
+            "INSERT INTO campaign_queue (user_id, username, first_name, source_gc, contact_added, status, detail) VALUES (?, ?, ?, ?, 0, 'PICKED', 'Ready')",
             (u["user_id"], u["username"], u["first_name"], source_gc),
         )
     conn.commit()
     conn.close()
 
 
-def db_update_queue_item(user_id: int, status: str, detail: str):
+def db_update_queue_item(user_id: int, status: str, detail: str, contact_added: int | None = None):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute(
-        "UPDATE campaign_queue SET status = ?, detail = ? WHERE user_id = ?",
-        (status, detail, user_id),
-    )
+    if contact_added is not None:
+        c.execute(
+            "UPDATE campaign_queue SET status = ?, detail = ?, contact_added = ? WHERE user_id = ?",
+            (status, detail, contact_added, user_id),
+        )
+    else:
+        c.execute(
+            "UPDATE campaign_queue SET status = ?, detail = ? WHERE user_id = ?",
+            (status, detail, user_id),
+        )
     conn.commit()
     conn.close()
 
 
-def db_get_queue(limit: int = 150) -> list[dict]:
+def db_get_queue(limit: int = 200) -> list[dict]:
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute(
-        "SELECT user_id, username, first_name, source_gc, status, detail FROM campaign_queue ORDER BY id ASC LIMIT ?",
+        "SELECT user_id, username, first_name, source_gc, contact_added, status, detail FROM campaign_queue ORDER BY id ASC LIMIT ?",
         (limit,),
     )
     rows = [
-        {"user_id": r[0], "username": r[1], "first_name": r[2], "source_gc": r[3], "status": r[4], "detail": r[5]}
+        {
+            "user_id": r[0],
+            "username": r[1],
+            "first_name": r[2],
+            "source_gc": r[3],
+            "contact_added": bool(r[4]),
+            "status": r[5],
+            "detail": r[6],
+        }
         for r in c.fetchall()
     ]
     conn.close()
@@ -161,18 +178,18 @@ def db_stats() -> dict:
     c = conn.cursor()
     c.execute("SELECT COUNT(*) FROM messaged_users")
     ever_sent = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM campaign_queue WHERE contact_added = 1")
+    contacts_added = c.fetchone()[0]
     c.execute("SELECT COUNT(*) FROM campaign_queue WHERE status = 'SENT'")
     round_sent = c.fetchone()[0]
     c.execute("SELECT COUNT(*) FROM campaign_queue WHERE status IN ('FAILED', 'SKIPPED')")
     round_err = c.fetchone()[0]
-    c.execute("SELECT COUNT(*) FROM campaign_queue")
-    round_total = c.fetchone()[0]
     conn.close()
     return {
         "ever_sent": ever_sent,
+        "contacts_added": contacts_added,
         "round_sent": round_sent,
         "round_err": round_err,
-        "round_total": round_total,
     }
 
 
@@ -184,6 +201,7 @@ worker_lock = threading.Lock()
 worker_state = {
     "running": False,
     "stop_requested": False,
+    "stage": "Idle",
     "current_gc": "",
     "gc_index": 0,
     "gc_total": 0,
@@ -198,7 +216,7 @@ def push_log(msg: str, level: str = "info"):
     ts = datetime.now().strftime("%I:%M:%S %p")
     with worker_lock:
         worker_state["logs"].insert(0, {"ts": ts, "msg": msg, "level": level})
-        worker_state["logs"] = worker_state["logs"][:200]
+        worker_state["logs"] = worker_state["logs"][:220]
 
 
 async def get_client() -> TelegramClient:
@@ -277,11 +295,13 @@ async def fetch_genuine_users_from_gc(tg: TelegramClient, entity, limit_users: i
         if not uname:
             continue
 
-        fname = " ".join(x for x in [getattr(sender, "first_name", None), getattr(sender, "last_name", None)] if x).strip() or uname
+        fname = (getattr(sender, "first_name", None) or "").strip() or uname
+        lname = (getattr(sender, "last_name", None) or "").strip()
         candidates[uid] = {
             "user_id": uid,
             "username": uname,
             "first_name": fname,
+            "last_name": lname,
             "entity": sender,
         }
 
@@ -293,11 +313,23 @@ async def fetch_genuine_users_from_gc(tg: TelegramClient, entity, limit_users: i
     return pool[:limit_users]
 
 
-async def dm_campaign_worker(
+async def interruptible_sleep(seconds: float):
+    slept = 0.0
+    while slept < seconds:
+        with worker_lock:
+            if worker_state["stop_requested"]:
+                break
+        step = min(1.0, seconds - slept)
+        await asyncio.sleep(step)
+        slept += step
+
+
+async def contact_then_dm_worker(
     group_ids: list[int],
     messages: list[str],
     per_gc_limit: int = 100,
-    delay_seconds: float = 60.0,
+    contact_delay: float = 1.5,
+    dm_delay_seconds: float = 60.0,
     typing_sim: bool = True,
 ):
     tg = await get_client()
@@ -311,9 +343,9 @@ async def dm_campaign_worker(
             worker_state["running"] = True
             worker_state["stop_requested"] = False
             worker_state["gc_total"] = len(group_ids)
-            worker_state["status_text"] = "Starting campaign..."
+            worker_state["status_text"] = "Starting 2-Stage Pipeline..."
 
-        push_log(f"Campaign active across {len(group_ids)} GC(s) | {per_gc_limit} users/GC | Gap {delay_seconds:.0f}s", "ok")
+        push_log(f"Started 2-Stage Pipeline across {len(group_ids)} GC(s) | {per_gc_limit} users/GC | DM Gap {dm_delay_seconds:.0f}s", "ok")
 
         for g_idx, gid in enumerate(group_ids, start=1):
             with worker_lock:
@@ -328,9 +360,11 @@ async def dm_campaign_worker(
                 push_log(f"Could not open GC {gid}: {e}", "err")
                 continue
 
+            # ── STAGE 1: PICK 100 GENUINE USERS & ADD TO CONTACTS ──────────────
             with worker_lock:
+                worker_state["stage"] = "Stage 1: Contact Sync"
                 worker_state["current_gc"] = gc_title
-                worker_state["status_text"] = f"Scanning '{gc_title}'..."
+                worker_state["status_text"] = f"[GC {g_idx}/{len(group_ids)}] Picking genuine users in '{gc_title}'..."
 
             push_log(f"[GC {g_idx}/{len(group_ids)}] Picking {per_gc_limit} genuine users from '{gc_title}'...", "info")
             already_ids = db_get_messaged_ids()
@@ -341,19 +375,67 @@ async def dm_campaign_worker(
                 continue
 
             db_add_queue_batch(gc_title, picked)
-            push_log(f"Loaded {len(picked)} users from '{gc_title}'. Sending normal DMs...", "ok")
+            push_log(f"Stage 1: Adding {len(picked)} picked users to Telegram Contacts...", "info")
 
             with worker_lock:
                 worker_state["progress_current"] = 0
                 worker_state["progress_total"] = len(picked)
 
-            for u_idx, u in enumerate(picked, start=1):
+            added_list = []
+            for idx, u in enumerate(picked, start=1):
+                with worker_lock:
+                    if worker_state["stop_requested"]:
+                        break
+                    worker_state["progress_current"] = idx
+                    worker_state["status_text"] = f"[Stage 1: Contacts] Adding @{u['username']} ({idx}/{len(picked)})"
+
+                try:
+                    input_user = await tg.get_input_entity(u["entity"])
+                    await tg(
+                        AddContactRequest(
+                            id=input_user,
+                            first_name=u["first_name"],
+                            last_name=u["last_name"],
+                            phone="",
+                            add_phone_privacy_exception=False,
+                        )
+                    )
+                    db_update_queue_item(u["user_id"], "CONTACT_ADDED", "In Contacts", contact_added=1)
+                    added_list.append(u)
+                    push_log(f"[Contact {idx}/{len(picked)}] Added @{u['username']} to contacts", "ok")
+                except errors.FloodWaitError as fw:
+                    wait_s = int(fw.seconds) + 3
+                    push_log(f"Contact FloodWait {fw.seconds}s -> waiting {wait_s}s...", "warn")
+                    await interruptible_sleep(wait_s)
+                    added_list.append(u)
+                except Exception as c_err:
+                    # Keep in list even if already in contacts or restricted so Stage 2 still attempts DM
+                    db_update_queue_item(u["user_id"], "CONTACT_ADDED", "Queued for DM", contact_added=1)
+                    added_list.append(u)
+                    push_log(f"[Contact {idx}/{len(picked)}] @{u['username']} ({str(c_err)[:35]})", "info")
+
+                if idx < len(picked):
+                    await interruptible_sleep(max(0.8, contact_delay))
+
+            with worker_lock:
+                if worker_state["stop_requested"]:
+                    break
+
+            # ── STAGE 2: SEND DMs TO ADDED CONTACTS (1 MIN GAP) ──────────────
+            with worker_lock:
+                worker_state["stage"] = "Stage 2: Messaging"
+                worker_state["progress_current"] = 0
+                worker_state["progress_total"] = len(added_list)
+
+            push_log(f"Stage 2: Starting DMs to {len(added_list)} contacts (Gap: {dm_delay_seconds:.0f}s)...", "ok")
+
+            for u_idx, u in enumerate(added_list, start=1):
                 with worker_lock:
                     if worker_state["stop_requested"]:
                         push_log("Stopped by user.", "warn")
                         break
                     worker_state["progress_current"] = u_idx
-                    worker_state["status_text"] = f"[GC {g_idx}/{len(group_ids)}] Messaging @{u['username']} ({u_idx}/{len(picked)})"
+                    worker_state["status_text"] = f"[Stage 2: DM] Messaging @{u['username']} ({u_idx}/{len(added_list)})"
 
                 msg_text = random.choice(messages).replace("{name}", u["first_name"]).replace("{username}", "@" + u["username"])
 
@@ -366,59 +448,51 @@ async def dm_campaign_worker(
                     await tg.send_message(peer, msg_text)
                     db_mark_messaged(u["user_id"], u["username"], u["first_name"], gc_title)
                     db_update_queue_item(u["user_id"], "SENT", "Delivered")
-                    push_log(f"[{u_idx}/{len(picked)}] Sent -> @{u['username']}", "ok")
+                    push_log(f"[DM {u_idx}/{len(added_list)}] Sent -> @{u['username']}", "ok")
 
                 except errors.FloodWaitError as fw:
                     wait_s = int(fw.seconds) + 3
                     db_update_queue_item(u["user_id"], "SKIPPED", f"Wait {fw.seconds}s")
-                    push_log(f"Telegram wait {fw.seconds}s -> waiting {wait_s}s and continuing...", "warn")
-                    await asyncio.sleep(wait_s)
+                    push_log(f"Wait {fw.seconds}s -> waiting {wait_s}s and continuing...", "warn")
+                    await interruptible_sleep(wait_s)
 
                 except errors.PeerFloodError:
-                    # Do NOT kill the campaign; mark user skipped, wait the configured delay, and keep going
-                    db_update_queue_item(u["user_id"], "SKIPPED", "Skipped")
-                    push_log(f"[{u_idx}/{len(picked)}] Skipped @{u['username']} (non-mutual/spam limit) -> continuing...", "warn")
+                    db_update_queue_item(u["user_id"], "SKIPPED", "Skipped (limit)")
+                    push_log(f"[DM {u_idx}/{len(added_list)}] Skipped @{u['username']} -> continuing...", "warn")
 
                 except (errors.UserPrivacyRestrictedError, errors.UserIsBlockedError, errors.InputUserDeactivatedError):
                     db_update_queue_item(u["user_id"], "SKIPPED", "Privacy/Blocked")
-                    push_log(f"[{u_idx}/{len(picked)}] Skipped @{u['username']} (Privacy)", "warn")
+                    push_log(f"[DM {u_idx}/{len(added_list)}] Skipped @{u['username']} (Privacy)", "warn")
 
                 except Exception as e:
                     err_s = str(e)[:55]
                     db_update_queue_item(u["user_id"], "FAILED", err_s)
-                    push_log(f"[{u_idx}/{len(picked)}] Failed @{u['username']} -> {err_s}", "err")
+                    push_log(f"[DM {u_idx}/{len(added_list)}] Failed @{u['username']} -> {err_s}", "err")
 
-                if u_idx < len(picked):
+                if u_idx < len(added_list):
                     with worker_lock:
                         if worker_state["stop_requested"]:
                             break
-                        worker_state["status_text"] = f"Waiting {int(delay_seconds)}s before next DM..."
-                    # Interruptible sleep so Stop responds immediately even on 1-minute gaps
-                    slept = 0.0
-                    while slept < delay_seconds:
-                        with worker_lock:
-                            if worker_state["stop_requested"]:
-                                break
-                        step = min(1.0, delay_seconds - slept)
-                        await asyncio.sleep(step)
-                        slept += step
+                        worker_state["status_text"] = f"Waiting {int(dm_delay_seconds)}s before next contact..."
+                    await interruptible_sleep(dm_delay_seconds)
 
             with worker_lock:
                 if worker_state["stop_requested"]:
                     break
 
             if g_idx < len(group_ids):
-                push_log(f"Finished '{gc_title}'. Moving to next GC...", "info")
-                await asyncio.sleep(3.0)
+                push_log(f"Completed '{gc_title}'. Moving to next GC...", "info")
+                await interruptible_sleep(3.0)
 
     except Exception as fatal:
         push_log(f"Error: {fatal}", "err")
     finally:
         with worker_lock:
             worker_state["running"] = False
+            worker_state["stage"] = "Idle"
             if not worker_state["stop_requested"]:
                 worker_state["status_text"] = "Completed"
-        push_log("Campaign finished.", "ok")
+        push_log("Pipeline finished.", "ok")
 
 
 # ── Flask API Routes ──────────────────────────────────────────────────────────
@@ -451,7 +525,7 @@ def api_status():
     with worker_lock:
         w = dict(worker_state)
 
-    return jsonify({**auth, "stats": db_stats(), "queue": db_get_queue(120), "worker": w})
+    return jsonify({**auth, "stats": db_stats(), "queue": db_get_queue(200), "worker": w})
 
 
 @app.route("/api/auth/send_code", methods=["POST"])
@@ -470,7 +544,7 @@ def api_send_code():
         h = run_coro(_send(), timeout=25)
         auth_state["phone"] = phone
         auth_state["hash"] = h
-        return jsonify({"ok": True, "message": "OTP sent to Telegram"})
+        return jsonify({"ok": True, "message": "OTP sent to your Telegram"})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 400
 
@@ -499,9 +573,9 @@ def api_verify_code():
     try:
         res = run_coro(_verify(), timeout=25)
         if res == "2FA_REQUIRED":
-            return jsonify({"ok": False, "need_2fa": True, "error": "2FA password required"}), 400
-        push_log("Account connected.", "ok")
-        return jsonify({"ok": True, "message": "Connected successfully"})
+            return jsonify({"ok": False, "need_2fa": True, "error": "2FA Cloud Password required"}), 400
+        push_log("Account authorized.", "ok")
+        return jsonify({"ok": True, "message": "Login successful"})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 400
 
@@ -541,6 +615,7 @@ def api_start_campaign():
     group_ids = data.get("group_ids") or []
     messages = [m.strip() for m in (data.get("messages") or []) if m.strip()]
     per_gc_limit = int(data.get("per_gc_limit") or 100)
+    contact_delay = float(data.get("contact_delay") or 1.5)
     delay_val = float(data.get("delay_value") or 1.0)
     delay_unit = (data.get("delay_unit") or "minutes").strip().lower()
     typing_sim = bool(data.get("typing_sim", True))
@@ -550,26 +625,27 @@ def api_start_campaign():
     if not messages:
         return jsonify({"ok": False, "error": "Add at least 1 message"}), 400
 
-    delay_seconds = delay_val * 60.0 if delay_unit == "minutes" else delay_val
-    delay_seconds = max(3.0, delay_seconds)
+    dm_delay_seconds = delay_val * 60.0 if delay_unit == "minutes" else delay_val
+    dm_delay_seconds = max(3.0, dm_delay_seconds)
 
     with worker_lock:
         if worker_state["running"]:
-            return jsonify({"ok": False, "error": "Campaign already running"}), 400
+            return jsonify({"ok": False, "error": "Already running"}), 400
         worker_state["running"] = True
         worker_state["stop_requested"] = False
 
     asyncio.run_coroutine_threadsafe(
-        dm_campaign_worker(
+        contact_then_dm_worker(
             group_ids=[int(x) for x in group_ids],
             messages=messages,
             per_gc_limit=max(1, min(per_gc_limit, 250)),
-            delay_seconds=delay_seconds,
+            contact_delay=max(0.8, contact_delay),
+            dm_delay_seconds=dm_delay_seconds,
             typing_sim=typing_sim,
         ),
         tg_loop,
     )
-    return jsonify({"ok": True, "message": f"Started across {len(group_ids)} GC(s)"})
+    return jsonify({"ok": True, "message": f"Started 2-Stage Pipeline ({len(group_ids)} GC)"})
 
 
 @app.route("/api/stop_campaign", methods=["POST"])
@@ -588,10 +664,10 @@ def api_reset_history():
     c.execute("DELETE FROM campaign_queue")
     conn.commit()
     conn.close()
-    push_log("Cleared seen users history.", "info")
+    push_log("Cleared seen history.", "info")
     return jsonify({"ok": True, "message": "History cleared"})
 
-HTML_TEMPLATE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>NexaDM — Direct Outreach Console</title>\n  <link rel="preconnect" href="https://fonts.googleapis.com">\n  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">\n  <style>\n    :root {\n      --bg: #09090b;\n      --panel: #111114;\n      --panel-elev: #18181c;\n      --border: #27272a;\n      --border-hover: #3f3f46;\n      --text: #fafafa;\n      --muted: #a1a1aa;\n      --dim: #71717a;\n      --accent: #ffffff;\n      --accent-text: #09090b;\n      --emerald: #10b981;\n      --amber: #f59e0b;\n      --rose: #f43f5e;\n    }\n    * { box-sizing: border-box; margin: 0; padding: 0; font-family: \'Inter\', -apple-system, BlinkMacSystemFont, sans-serif; }\n    body {\n      background: var(--bg);\n      color: var(--text);\n      padding: 20px 16px 48px;\n      max-width: 1120px;\n      margin: 0 auto;\n      line-height: 1.5;\n      -webkit-font-smoothing: antialiased;\n    }\n    #toastStack {\n      position: fixed; bottom: 20px; right: 20px; z-index: 9999;\n      display: flex; flex-direction: column; gap: 8px; max-width: 340px;\n    }\n    .toast {\n      padding: 11px 15px; border-radius: 10px; font-size: 0.82rem; font-weight: 500;\n      background: #18181b; border: 1px solid var(--border-hover); color: var(--text);\n      box-shadow: 0 10px 28px rgba(0,0,0,0.6); animation: fadeUp 0.2s ease;\n    }\n    .toast.ok { border-left: 3px solid var(--emerald); }\n    .toast.err { border-left: 3px solid var(--rose); }\n    .toast.info { border-left: 3px solid #a1a1aa; }\n    @keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }\n\n    .header {\n      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;\n      padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 20px;\n    }\n    .brand { display: flex; align-items: center; gap: 10px; }\n    .brand-mark {\n      width: 26px; height: 26px; border-radius: 7px; background: #fafafa; color: #09090b;\n      display: grid; place-items: center; font-weight: 700; font-size: 0.8rem; letter-spacing: -0.5px;\n    }\n    .brand-title { font-size: 1rem; font-weight: 600; letter-spacing: -0.02em; }\n    .status-chip {\n      display: inline-flex; align-items: center; gap: 7px;\n      padding: 5px 12px; border-radius: 999px; font-size: 0.76rem; font-weight: 500;\n      background: var(--panel); border: 1px solid var(--border); color: var(--muted);\n    }\n    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }\n    .dot.on { background: var(--emerald); box-shadow: 0 0 8px rgba(16,185,129,0.6); }\n\n    .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }\n    @media (max-width: 720px) { .metrics { grid-template-columns: repeat(2, 1fr); } }\n    .metric-box {\n      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;\n    }\n    .metric-label { font-size: 0.73rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }\n    .metric-val { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.03em; }\n\n    .layout-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }\n    @media (max-width: 820px) { .layout-2 { grid-template-columns: 1fr; } }\n\n    .box {\n      background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px;\n    }\n    .box-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; }\n    .box-title { font-size: 0.92rem; font-weight: 600; letter-spacing: -0.01em; }\n    .sub { font-size: 0.78rem; color: var(--muted); margin-bottom: 12px; }\n\n    label { display: block; font-size: 0.75rem; color: var(--muted); margin: 10px 0 5px; font-weight: 500; }\n    input, select, textarea {\n      width: 100%; padding: 9px 12px; border-radius: 9px;\n      border: 1px solid var(--border); background: var(--panel-elev);\n      color: var(--text); font-size: 0.85rem; outline: none; transition: border-color 0.15s;\n    }\n    input:focus, select:focus, textarea:focus { border-color: #71717a; }\n\n    .btn {\n      display: inline-flex; align-items: center; justify-content: center;\n      padding: 8px 14px; border-radius: 9px; border: 1px solid transparent;\n      font-size: 0.82rem; font-weight: 600; cursor: pointer; transition: all 0.15s;\n      background: var(--accent); color: var(--accent-text);\n    }\n    .btn:hover { opacity: 0.92; }\n    .btn:disabled { opacity: 0.4; cursor: not-allowed; }\n    .btn-sec { background: var(--panel-elev); border-color: var(--border); color: var(--text); }\n    .btn-sec:hover { border-color: var(--border-hover); }\n    .btn-danger { background: rgba(244,63,94,0.12); border-color: rgba(244,63,94,0.35); color: #fda4af; }\n    .btn-sm { padding: 5px 10px; font-size: 0.75rem; }\n    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px; }\n\n    .list-area {\n      max-height: 270px; overflow-y: auto; border: 1px solid var(--border);\n      border-radius: 10px; background: var(--bg); padding: 6px;\n    }\n    .gc-row {\n      display: flex; align-items: center; justify-content: space-between; gap: 10px;\n      padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 0.83rem; margin: 0;\n    }\n    .gc-row:hover { background: var(--panel-elev); }\n    .gc-row input { width: auto; accent-color: #fafafa; }\n\n    .tpl-card {\n      display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;\n      padding: 9px 11px; border-radius: 9px; background: var(--panel-elev);\n      border: 1px solid var(--border); margin-bottom: 6px; font-size: 0.81rem; color: #e4e4e7;\n    }\n    .q-item {\n      display: flex; justify-content: space-between; align-items: center;\n      padding: 7px 10px; border-bottom: 1px solid rgba(39,39,42,0.6); font-size: 0.8rem;\n    }\n    .q-item:last-child { border-bottom: none; }\n    .st-SENT { color: var(--emerald); font-weight: 600; font-size: 0.73rem; }\n    .st-SKIPPED { color: var(--amber); font-weight: 600; font-size: 0.73rem; }\n    .st-FAILED { color: var(--rose); font-weight: 600; font-size: 0.73rem; }\n    .st-QUEUED { color: var(--dim); font-size: 0.73rem; }\n\n    .log-row {\n      font-family: \'JetBrains Mono\', monospace; font-size: 0.74rem;\n      padding: 5px 6px; border-bottom: 1px solid rgba(39,39,42,0.5);\n    }\n    .log-ok { color: #6ee7b7; }\n    .log-warn { color: #fcd34d; }\n    .log-err { color: #fda4af; }\n    .log-info { color: #a1a1aa; }\n\n    .switch-line { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 0.81rem; color: #d4d4d8; }\n    .switch-line input { width: auto; accent-color: #fafafa; }\n    .hidden { display: none; }\n  </style>\n</head>\n<body>\n  <div id="toastStack"></div>\n\n  <header class="header">\n    <div class="brand">\n      <div class="brand-mark">N</div>\n      <span class="brand-title">NexaDM Outreach</span>\n    </div>\n    <div style="display:flex; align-items:center; gap:10px;">\n      <div class="status-chip">\n        <span id="connDot" class="dot"></span>\n        <span id="connText">Connecting...</span>\n      </div>\n      <button id="signOutBtn" class="btn btn-danger btn-sm hidden" onclick="logoutAccount()">Sign Out</button>\n    </div>\n  </header>\n\n  <section id="authSection" class="box hidden" style="margin-bottom:18px;">\n    <div class="box-head"><span class="box-title">Connect Telegram Account</span></div>\n    <div class="layout-2" style="margin-bottom:0;">\n      <div>\n        <label>Phone Number (with country code)</label>\n        <input id="phoneInp" placeholder="+919876543210" />\n        <div class="btn-row"><button id="sendOtpBtn" class="btn" onclick="sendOtp()">Send OTP</button></div>\n      </div>\n      <div>\n        <label>Verification Code</label>\n        <input id="otpInp" placeholder="Enter OTP" />\n        <label>2FA Password (Optional)</label>\n        <input id="twoFaInp" type="password" placeholder="Cloud Password" />\n        <div class="btn-row"><button id="verifyOtpBtn" class="btn" onclick="verifyOtp()">Verify & Connect</button></div>\n      </div>\n    </div>\n  </section>\n\n  <section class="metrics">\n    <div class="metric-box">\n      <div class="metric-label">Total Messaged</div>\n      <div class="metric-val" id="mEver">0</div>\n    </div>\n    <div class="metric-box">\n      <div class="metric-label">Current Round Sent</div>\n      <div class="metric-val" id="mSent" style="color:var(--emerald);">0</div>\n    </div>\n    <div class="metric-box">\n      <div class="metric-label">Skipped / Failed</div>\n      <div class="metric-val" id="mErr" style="color:var(--amber);">0</div>\n    </div>\n    <div class="metric-box">\n      <div class="metric-label">GC Queue</div>\n      <div class="metric-val" id="mGC">0 / 0</div>\n    </div>\n  </section>\n\n  <section class="layout-2">\n    <div class="box">\n      <div class="box-head">\n        <span class="box-title">1. Target Groups (<span id="selCount">0</span> selected)</span>\n        <div style="display:flex; gap:6px;">\n          <button class="btn btn-sec btn-sm" onclick="loadGroups()">Refresh</button>\n          <button class="btn btn-sec btn-sm" onclick="selectAllGCs(true)">All</button>\n          <button class="btn btn-sec btn-sm" onclick="selectAllGCs(false)">None</button>\n        </div>\n      </div>\n      <div class="sub">Select one or more groups. The engine picks up to 100 genuine active members per group (ignoring bots and admins) and rotates automatically.</div>\n      <div id="gcBox" class="list-area">Loading groups...</div>\n    </div>\n\n    <div class="box">\n      <div class="box-head"><span class="box-title">2. Message Templates & Timing</span></div>\n      <div class="sub">Add message variations below. Use <code>{name}</code> to insert the user\'s first name.</div>\n\n      <div id="tplContainer" style="max-height:135px; overflow-y:auto; margin-bottom:8px;"></div>\n\n      <textarea id="newTplInp" rows="2" placeholder="Write another message variation..."></textarea>\n      <button class="btn btn-sec btn-sm" style="margin-top:6px;" onclick="addTemplate()">+ Add Variation</button>\n\n      <div style="display:flex; gap:10px; margin-top:6px;">\n        <div style="flex:1;">\n          <label>Users Per GC</label>\n          <input id="perGcInp" type="number" value="100" min="1" max="250" />\n        </div>\n        <div style="flex:1;">\n          <label>Interval</label>\n          <input id="delayValInp" type="number" step="0.5" value="1" min="1" />\n        </div>\n        <div style="flex:1;">\n          <label>Unit</label>\n          <select id="delayUnitSel">\n            <option value="minutes" selected>Minutes</option>\n            <option value="seconds">Seconds</option>\n          </select>\n        </div>\n      </div>\n\n      <div class="switch-line">\n        <input type="checkbox" id="typingChk" checked />\n        <label for="typingChk" style="margin:0;">Human Typing Indicator Bypass</label>\n      </div>\n\n      <div class="btn-row">\n        <button id="startBtn" class="btn" onclick="startCampaign()">Start Campaign</button>\n        <button id="stopBtn" class="btn btn-danger" onclick="stopCampaign()" disabled>Stop</button>\n        <button class="btn btn-sec" onclick="resetHistory()">Reset History</button>\n      </div>\n      <div id="statusBar" style="margin-top:12px; font-size:0.8rem; color:var(--muted);">Status: Ready</div>\n    </div>\n  </section>\n\n  <section class="layout-2">\n    <div class="box">\n      <div class="box-head"><span class="box-title">Active Queue (<span id="qCount">0</span>)</span></div>\n      <div id="queueBox" class="list-area">No users queued.</div>\n    </div>\n    <div class="box">\n      <div class="box-head"><span class="box-title">Delivery Log</span></div>\n      <div id="logBox" class="list-area">Waiting to start...</div>\n    </div>\n  </section>\n\n<script>\nlet templates = [\n  "@tosifnetworkgc 𝗝𝗢𝗜𝗡 𝗖𝗛𝗔𝗧 𝗚𝗥𝗢𝗨𝗣",\n  "Hey {name}, @tosifnetworkgc 𝗝𝗢𝗜𝗡 𝗖𝗛𝗔𝗧 𝗚𝗥𝗢𝗨𝗣"\n];\nlet groupsData = [];\nlet selectedIds = new Set();\n\nfunction toast(msg, type = \'info\') {\n  const stack = document.getElementById(\'toastStack\');\n  const el = document.createElement(\'div\');\n  el.className = `toast ${type}`;\n  el.textContent = msg;\n  stack.appendChild(el);\n  setTimeout(() => { el.style.opacity = \'0\'; setTimeout(() => el.remove(), 250); }, 3200);\n}\n\nfunction renderTemplates() {\n  document.getElementById(\'tplContainer\').innerHTML = templates.map((t, i) => `\n    <div class="tpl-card">\n      <span>${t}</span>\n      <button class="btn btn-danger btn-sm" style="padding:2px 7px;" onclick="delTemplate(${i})">✕</button>\n    </div>\n  `).join(\'\');\n}\n\nfunction addTemplate() {\n  const v = document.getElementById(\'newTplInp\').value.trim();\n  if (!v) { toast(\'Enter message text first\', \'err\'); return; }\n  templates.push(v);\n  document.getElementById(\'newTplInp\').value = \'\';\n  renderTemplates();\n  toast(\'Template added\', \'ok\');\n}\n\nfunction delTemplate(i) {\n  if (templates.length <= 1) { toast(\'Keep at least 1 message\', \'err\'); return; }\n  templates.splice(i, 1);\n  renderTemplates();\n}\n\nfunction renderGroups() {\n  document.getElementById(\'selCount\').textContent = selectedIds.size;\n  const box = document.getElementById(\'gcBox\');\n  if (!groupsData.length) {\n    box.innerHTML = \'<div style="padding:10px; color:#71717a; font-size:0.8rem;">No groups found.</div>\';\n    return;\n  }\n  box.innerHTML = groupsData.map(g => `\n    <label class="gc-row">\n      <span style="display:flex; align-items:center; gap:9px;">\n        <input type="checkbox" ${selectedIds.has(g.id) ? \'checked\' : \'\'} onchange="onToggleGC(${g.id}, this.checked)" />\n        <span>${g.title}</span>\n      </span>\n      <span style="color:#71717a; font-size:0.74rem;">${g.members_count || \'\'}</span>\n    </label>\n  `).join(\'\');\n}\n\nfunction onToggleGC(id, checked) {\n  if (checked) selectedIds.add(id);\n  else selectedIds.delete(id);\n  document.getElementById(\'selCount\').textContent = selectedIds.size;\n}\n\nfunction selectAllGCs(all) {\n  selectedIds.clear();\n  if (all) groupsData.forEach(g => selectedIds.add(g.id));\n  renderGroups();\n}\n\nasync function loadGroups() {\n  const r = await fetch(\'/api/groups\');\n  const d = await r.json();\n  if (!d.ok) { toast(d.error || \'Failed to load groups\', \'err\'); return; }\n  groupsData = d.groups || [];\n  renderGroups();\n  toast(`Loaded ${groupsData.length} groups`, \'ok\');\n}\n\nasync function sendOtp() {\n  const phone = document.getElementById(\'phoneInp\').value.trim();\n  const btn = document.getElementById(\'sendOtpBtn\');\n  btn.disabled = true; btn.textContent = \'Sending...\';\n  try {\n    const r = await fetch(\'/api/auth/send_code\', {\n      method: \'POST\', headers: {\'Content-Type\': \'application/json\'},\n      body: JSON.stringify({phone})\n    });\n    const d = await r.json();\n    toast(d.ok ? d.message : d.error, d.ok ? \'ok\' : \'err\');\n  } finally {\n    btn.disabled = false; btn.textContent = \'Send OTP\';\n  }\n}\n\nasync function verifyOtp() {\n  const code = document.getElementById(\'otpInp\').value.trim();\n  const password = document.getElementById(\'twoFaInp\').value.trim();\n  const btn = document.getElementById(\'verifyOtpBtn\');\n  btn.disabled = true; btn.textContent = \'Verifying...\';\n  try {\n    const r = await fetch(\'/api/auth/verify_code\', {\n      method: \'POST\', headers: {\'Content-Type\': \'application/json\'},\n      body: JSON.stringify({code, password})\n    });\n    const d = await r.json();\n    if (d.ok) {\n      toast(d.message, \'ok\');\n      document.getElementById(\'otpInp\').value = \'\';\n      document.getElementById(\'twoFaInp\').value = \'\';\n      syncStatus();\n      loadGroups();\n    } else {\n      toast(d.error, \'err\');\n    }\n  } finally {\n    btn.disabled = false; btn.textContent = \'Verify & Connect\';\n  }\n}\n\nasync function logoutAccount() {\n  const r = await fetch(\'/api/auth/logout\', {method: \'POST\'});\n  const d = await r.json();\n  toast(d.message || \'Signed out\', \'info\');\n  syncStatus();\n}\n\nasync function startCampaign() {\n  if (!selectedIds.size) { toast(\'Select at least 1 group first\', \'err\'); return; }\n  const r = await fetch(\'/api/start_campaign\', {\n    method: \'POST\', headers: {\'Content-Type\': \'application/json\'},\n    body: JSON.stringify({\n      group_ids: Array.from(selectedIds),\n      messages: templates,\n      per_gc_limit: document.getElementById(\'perGcInp\').value,\n      delay_value: document.getElementById(\'delayValInp\').value,\n      delay_unit: document.getElementById(\'delayUnitSel\').value,\n      typing_sim: document.getElementById(\'typingChk\').checked\n    })\n  });\n  const d = await r.json();\n  toast(d.ok ? d.message : d.error, d.ok ? \'ok\' : \'err\');\n  syncStatus();\n}\n\nasync function stopCampaign() {\n  const r = await fetch(\'/api/stop_campaign\', {method: \'POST\'});\n  const d = await r.json();\n  toast(d.message, \'info\');\n  syncStatus();\n}\n\nasync function resetHistory() {\n  const r = await fetch(\'/api/reset_history\', {method: \'POST\'});\n  const d = await r.json();\n  toast(d.message, \'ok\');\n  syncStatus();\n}\n\nasync function syncStatus() {\n  try {\n    const r = await fetch(\'/api/status\');\n    const d = await r.json();\n    const dot = document.getElementById(\'connDot\');\n    const txt = document.getElementById(\'connText\');\n    const authSec = document.getElementById(\'authSection\');\n    const outBtn = document.getElementById(\'signOutBtn\');\n\n    if (d.authorized) {\n      dot.className = \'dot on\';\n      txt.textContent = `${d.user.name || \'Connected\'} (+${d.user.phone})`;\n      authSec.classList.add(\'hidden\');\n      outBtn.classList.remove(\'hidden\');\n    } else {\n      dot.className = \'dot\';\n      txt.textContent = \'Not Connected\';\n      authSec.classList.remove(\'hidden\');\n      outBtn.classList.add(\'hidden\');\n    }\n\n    document.getElementById(\'mEver\').textContent = d.stats.ever_sent;\n    document.getElementById(\'mSent\').textContent = d.stats.round_sent;\n    document.getElementById(\'mErr\').textContent = d.stats.round_err;\n\n    const w = d.worker;\n    document.getElementById(\'mGC\').textContent = `${w.gc_index} / ${w.gc_total}`;\n    document.getElementById(\'statusBar\').textContent = `Status: ${w.status_text}`;\n    document.getElementById(\'startBtn\').disabled = Boolean(w.running);\n    document.getElementById(\'stopBtn\').disabled = !w.running;\n\n    const q = d.queue || [];\n    document.getElementById(\'qCount\').textContent = q.length;\n    document.getElementById(\'queueBox\').innerHTML = !q.length\n      ? \'<div style="padding:10px; color:#71717a; font-size:0.8rem;">No users queued.</div>\'\n      : q.map(u => `\n        <div class="q-item">\n          <span>@${u.username} <span style="color:#71717a;">(${u.first_name})</span></span>\n          <span class="st-${u.status}">${u.status}</span>\n        </div>\n      `).join(\'\');\n\n    const logs = w.logs || [];\n    if (logs.length) {\n      document.getElementById(\'logBox\').innerHTML = logs.map(l =>\n        `<div class="log-row log-${l.level}">[${l.ts}] ${l.msg}</div>`\n      ).join(\'\');\n    }\n  } catch (e) {}\n}\n\nrenderTemplates();\nsyncStatus();\nloadGroups();\nsetInterval(syncStatus, 2000);\n</script>\n</body>\n</html>'
+HTML_TEMPLATE = '<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n  <title>PulseStream Outreach Studio</title>\n  <style>\n    :root {\n      --bg: #06080d;\n      --surface: rgba(15, 20, 32, 0.9);\n      --surface-2: #0d1320;\n      --border: rgba(148, 163, 184, 0.14);\n      --text: #f8fafc;\n      --muted: #94a3b8;\n      --accent: #6366f1;\n      --accent-2: #22d3ee;\n      --ok: #10b981;\n      --err: #ef4444;\n      --warn: #f59e0b;\n    }\n    * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }\n    body {\n      background: radial-gradient(circle at 12% 8%, rgba(99,102,241,0.16), transparent 38%),\n                  radial-gradient(circle at 88% 12%, rgba(34,211,238,0.12), transparent 40%),\n                  var(--bg);\n      color: var(--text); padding: 16px; max-width: 1120px; margin: 0 auto; min-height: 100vh;\n    }\n    #toastStack {\n      position: fixed; top: 18px; right: 18px; z-index: 9999;\n      display: flex; flex-direction: column; gap: 8px; max-width: 340px;\n    }\n    .toast {\n      padding: 11px 15px; border-radius: 12px; font-size: 0.83rem; font-weight: 500;\n      background: rgba(15, 23, 42, 0.96); border: 1px solid var(--border);\n      box-shadow: 0 12px 30px rgba(0,0,0,0.5); backdrop-filter: blur(12px);\n      animation: fadeIn 0.2s ease;\n    }\n    .toast.ok { border-color: rgba(16,185,129,0.5); color: #6ee7b7; }\n    .toast.err { border-color: rgba(239,68,68,0.5); color: #fca5a5; }\n    .toast.info { border-color: rgba(99,102,241,0.5); color: #c7d2fe; }\n    @keyframes fadeIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }\n\n    /* Dedicated Full-Screen Login View */\n    .login-shell {\n      min-height: 86vh; display: flex; align-items: center; justify-content: center; padding: 16px;\n    }\n    .login-card {\n      width: 100%; max-width: 440px; background: var(--surface); border: 1px solid var(--border);\n      border-radius: 20px; padding: 28px; backdrop-filter: blur(16px);\n      box-shadow: 0 24px 60px rgba(0,0,0,0.55);\n    }\n    .login-head { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }\n    .logo-mark {\n      width: 34px; height: 34px; border-radius: 10px;\n      background: linear-gradient(135deg, var(--accent), var(--accent-2));\n      display: grid; place-items: center; font-weight: 800; font-size: 0.95rem; color: #fff;\n    }\n    .login-title { font-size: 1.2rem; font-weight: 700; }\n    .login-sub { font-size: 0.8rem; color: var(--muted); margin-bottom: 16px; line-height: 1.45; }\n\n    /* Studio Workspace */\n    .nav {\n      display: flex; justify-content: space-between; align-items: center;\n      padding: 14px 18px; border-radius: 16px; background: var(--surface);\n      border: 1px solid var(--border); backdrop-filter: blur(14px); margin-bottom: 16px; flex-wrap: wrap; gap: 10px;\n    }\n    .brand { display: flex; align-items: center; gap: 10px; }\n    .brand-name { font-size: 1.08rem; font-weight: 700; }\n    .badge {\n      padding: 6px 12px; border-radius: 999px; font-size: 0.76rem; font-weight: 600;\n      background: rgba(99,102,241,0.14); border: 1px solid rgba(99,102,241,0.35); color: #c7d2fe;\n    }\n    .badge.ok { background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.4); color: #6ee7b7; }\n    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }\n    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 13px 15px; }\n    .kpi-num { font-size: 1.4rem; font-weight: 800; margin-bottom: 2px; }\n    .kpi-lbl { font-size: 0.74rem; color: var(--muted); }\n    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-bottom: 16px; }\n    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 16px; }\n    .panel-hd { display: flex; justify-content: space-between; align-items: center; font-size: 0.96rem; font-weight: 700; margin-bottom: 8px; color: #f1f5f9; gap: 8px; }\n    .hint { font-size: 0.76rem; color: var(--muted); line-height: 1.45; margin-bottom: 10px; }\n    label { display: block; font-size: 0.77rem; color: var(--muted); margin: 9px 0 4px; font-weight: 500; }\n    input, select, textarea {\n      width: 100%; padding: 9px 12px; border-radius: 10px;\n      border: 1px solid rgba(148,163,184,0.2); background: var(--surface-2);\n      color: var(--text); font-size: 0.87rem; outline: none;\n    }\n    input:focus, select:focus, textarea:focus { border-color: var(--accent); }\n    button {\n      margin-top: 10px; padding: 9px 14px; border-radius: 10px; border: none;\n      background: linear-gradient(135deg, var(--accent), #4f46e5); color: #fff;\n      font-weight: 600; font-size: 0.84rem; cursor: pointer;\n    }\n    button:disabled { opacity: 0.45; cursor: not-allowed; }\n    button.ok { background: linear-gradient(135deg, var(--ok), #059669); }\n    button.err { background: linear-gradient(135deg, var(--err), #dc2626); }\n    button.sec { background: rgba(148,163,184,0.12); border: 1px solid var(--border); color: var(--text); }\n    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }\n    .list-box { max-height: 280px; overflow-y: auto; border-radius: 11px; border: 1px solid var(--border); background: var(--surface-2); padding: 8px; }\n    .gc-item {\n      display: flex; align-items: center; justify-content: space-between; gap: 8px;\n      padding: 7px 9px; border-radius: 8px; cursor: pointer; font-size: 0.82rem; margin: 0;\n    }\n    .gc-item:hover { background: rgba(99,102,241,0.1); }\n    .gc-item input { width: auto; accent-color: var(--accent); }\n    .item-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 8px; border-bottom: 1px solid rgba(148,163,184,0.08); font-size: 0.8rem; gap: 8px; }\n    .item-row:last-child { border-bottom: none; }\n    .st-SENT { color: #34d399; font-weight: 700; font-size: 0.73rem; }\n    .st-CONTACT_ADDED { color: #38bdf8; font-weight: 700; font-size: 0.73rem; }\n    .st-SKIPPED { color: #fbbf24; font-weight: 700; font-size: 0.73rem; }\n    .st-FAILED { color: #f87171; font-weight: 700; font-size: 0.73rem; }\n    .st-PICKED { color: #94a3b8; font-weight: 600; font-size: 0.73rem; }\n    .tpl-chip { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 9px; background: rgba(99,102,241,0.09); border: 1px solid rgba(99,102,241,0.25); margin-bottom: 6px; font-size: 0.8rem; }\n    .log-line { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem; padding: 4px 2px; border-bottom: 1px solid rgba(148,163,184,0.07); }\n    .log-ok { color: #6ee7b7; }\n    .log-warn { color: #fcd34d; }\n    .log-err { color: #fca5a5; }\n    .log-info { color: #cbd5e1; }\n    .toggle-line { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 0.81rem; color: #cbd5e1; }\n    .toggle-line input { width: auto; accent-color: var(--ok); }\n    .hidden { display: none !important; }\n  </style>\n</head>\n<body>\n  <div id="toastStack"></div>\n\n  <!-- 1. DEDICATED LOGIN VIEW (Visible Only When Logged Out) -->\n  <div id="loginView" class="login-shell">\n    <div class="login-card">\n      <div class="login-head">\n        <div class="logo-mark">PS</div>\n        <div>\n          <div class="login-title">PulseStream Studio</div>\n          <div style="font-size:0.75rem; color:#94a3b8;">Account Authorization Required</div>\n        </div>\n      </div>\n      <div class="login-sub">Apna Telegram account login karein. Login hote hi saare joined GCs, Contact Sync, aur Automated Messaging features khul jayenge.</div>\n\n      <label>Phone Number (with country code)</label>\n      <input id="phoneInp" placeholder="+919876543210" />\n      <button id="sendOtpBtn" style="width:100%;" onclick="sendOtp()">Send OTP Code</button>\n\n      <div style="margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">\n        <label>Verification OTP Code</label>\n        <input id="codeInp" placeholder="Enter Telegram OTP" />\n        <label>2FA Password (Optional)</label>\n        <input id="passInp" type="password" placeholder="2FA Cloud Password" />\n        <button id="verifyOtpBtn" class="ok" style="width:100%;" onclick="verifyOtp()">Verify & Open Studio</button>\n      </div>\n    </div>\n  </div>\n\n  <!-- 2. FULL STUDIO WORKSPACE (Visible Only After Login) -->\n  <div id="studioView" class="hidden">\n    <div class="nav">\n      <div class="brand">\n        <div class="logo-mark">PS</div>\n        <div class="brand-name">PulseStream Outreach Studio</div>\n      </div>\n      <div class="row" style="margin-top:0;">\n        <span id="stageBadge" class="badge">Stage: Idle</span>\n        <span id="sessionBadge" class="badge ok">Connected</span>\n        <button class="err" style="margin-top:0; padding:6px 11px; font-size:0.77rem;" onclick="logoutAccount()">Sign Out</button>\n      </div>\n    </div>\n\n    <div class="kpis">\n      <div class="kpi"><div class="kpi-num" id="kContacts" style="color:#38bdf8;">0</div><div class="kpi-lbl">Added to Contacts</div></div>\n      <div class="kpi"><div class="kpi-num" id="kSent" style="color:#34d399;">0</div><div class="kpi-lbl">Messages Sent (Round)</div></div>\n      <div class="kpi"><div class="kpi-num" id="kEver">0</div><div class="kpi-lbl">Total Messaged (Unique)</div></div>\n      <div class="kpi"><div class="kpi-num" id="kGC" style="color:#fbbf24;">0 / 0</div><div class="kpi-lbl">GC Progress</div></div>\n    </div>\n\n    <div class="grid-2">\n      <!-- Left: Joined GCs Multi-Select -->\n      <div class="panel">\n        <div class="panel-hd">\n          <span>1. Joined Group Chats (<span id="selCount">0</span> selected)</span>\n          <div class="row" style="margin-top:0;">\n            <button class="sec" style="margin-top:0; padding:5px 10px; font-size:0.75rem;" onclick="loadGroups()">Refresh</button>\n            <button class="sec" style="margin-top:0; padding:5px 10px; font-size:0.75rem;" onclick="selectAllGCs(true)">Select All</button>\n            <button class="sec" style="margin-top:0; padding:5px 10px; font-size:0.75rem;" onclick="selectAllGCs(false)">Clear</button>\n          </div>\n        </div>\n        <div class="hint">Engine pehle har selected GC se <b>100 genuine users</b> (bots & admins ignore karke) utha kar aapke <b>Contacts</b> mein add karega, aur phir unhi contacts ko 1-1 minute ke gap se message bhejega.</div>\n        <div id="gcBox" class="list-box">Loading joined GCs...</div>\n      </div>\n\n      <!-- Right: Message Templates & 2-Stage Timing -->\n      <div class="panel">\n        <div class="panel-hd"><span>2. Message Templates & 2-Stage Timing</span></div>\n        <div class="hint">Alag-alag messages add karein — har contact ko randomly variation jayega. <code>{name}</code> se user ka naam auto-fill hoga.</div>\n\n        <div id="tplContainer" style="max-height:130px; overflow-y:auto; margin-bottom:8px;"></div>\n\n        <textarea id="newTplInp" rows="2" placeholder="Naya message likhein..."></textarea>\n        <button class="sec" style="margin-top:6px; padding:6px 12px; font-size:0.78rem;" onclick="addTemplate()">+ Add Message Variation</button>\n\n        <div style="display:flex; gap:8px; margin-top:8px;">\n          <div style="flex:1;">\n            <label>Users / GC</label>\n            <input id="perGcInp" type="number" value="100" min="1" max="250" />\n          </div>\n          <div style="flex:1;">\n            <label>Contact Add Gap (s)</label>\n            <input id="contactDelayInp" type="number" step="0.5" value="1.5" min="1" />\n          </div>\n          <div style="flex:1;">\n            <label>DM Gap</label>\n            <input id="delayValInp" type="number" step="0.5" value="1" min="1" />\n          </div>\n          <div style="flex:1;">\n            <label>Unit</label>\n            <select id="delayUnitSel">\n              <option value="minutes" selected>Minutes</option>\n              <option value="seconds">Seconds</option>\n            </select>\n          </div>\n        </div>\n\n        <div class="toggle-line">\n          <input type="checkbox" id="typingChk" checked />\n          <label for="typingChk" style="margin:0;">Human Typing Indicator Bypass</label>\n        </div>\n\n        <div class="row">\n          <button id="startBtn" class="ok" onclick="startCampaign()">Start Contact Sync & DM</button>\n          <button id="stopBtn" class="err" onclick="stopCampaign()" disabled>Stop</button>\n          <button class="sec" onclick="resetHistory()">Reset Seen History</button>\n        </div>\n        <div id="liveStatus" style="margin-top:10px; font-size:0.82rem; color:#38bdf8;">Status: Ready</div>\n      </div>\n    </div>\n\n    <div class="grid-2">\n      <div class="panel">\n        <div class="panel-hd"><span>Picked Users & Contact Sync Queue (<span id="qCount">0</span>)</span></div>\n        <div id="queueBox" class="list-box">No users picked yet.</div>\n      </div>\n      <div class="panel">\n        <div class="panel-hd"><span>Live Contact & DM Activity Stream</span></div>\n        <div id="streamBox" class="list-box">Ready.</div>\n      </div>\n    </div>\n  </div>\n\n<script>\nlet templates = [\n  "@tosifnetworkgc 𝗝𝗢𝗜𝗡 𝗖𝗛𝗔𝗧 𝗚𝗥𝗢𝗨𝗣 🔥 Active & Trusted Community!",\n  "Hey {name}, @tosifnetworkgc 𝗝𝗢𝗜𝗡 𝗖𝗛𝗔𝗧 𝗚𝗥𝗢𝗨𝗣 🚀"\n];\nlet groupsData = [];\nlet selectedIds = new Set();\nlet wasAuthorized = false;\n\nfunction toast(msg, type = \'info\') {\n  const stack = document.getElementById(\'toastStack\');\n  const el = document.createElement(\'div\');\n  el.className = `toast ${type}`;\n  el.textContent = msg;\n  stack.appendChild(el);\n  setTimeout(() => { el.style.opacity = \'0\'; setTimeout(() => el.remove(), 250); }, 3200);\n}\n\nfunction renderTemplates() {\n  document.getElementById(\'tplContainer\').innerHTML = templates.map((t, i) => `\n    <div class="tpl-chip">\n      <span>${t}</span>\n      <button class="err" style="margin-top:0; padding:3px 7px; font-size:0.7rem;" onclick="delTemplate(${i})">✕</button>\n    </div>\n  `).join(\'\');\n}\n\nfunction addTemplate() {\n  const v = document.getElementById(\'newTplInp\').value.trim();\n  if (!v) { toast(\'Pehle message likhein\', \'err\'); return; }\n  templates.push(v);\n  document.getElementById(\'newTplInp\').value = \'\';\n  renderTemplates();\n  toast(\'Message variation add ho gaya\', \'ok\');\n}\n\nfunction delTemplate(i) {\n  if (templates.length <= 1) { toast(\'Kam se kam 1 message zaroori hai\', \'err\'); return; }\n  templates.splice(i, 1);\n  renderTemplates();\n}\n\nfunction renderGroups() {\n  document.getElementById(\'selCount\').textContent = selectedIds.size;\n  const box = document.getElementById(\'gcBox\');\n  if (!groupsData.length) {\n    box.innerHTML = \'<div style="padding:10px; color:#94a3b8; font-size:0.8rem;">No joined GCs found.</div>\';\n    return;\n  }\n  box.innerHTML = groupsData.map(g => `\n    <label class="gc-item">\n      <span style="display:flex; align-items:center; gap:9px;">\n        <input type="checkbox" ${selectedIds.has(g.id) ? \'checked\' : \'\'} onchange="onToggleGC(${g.id}, this.checked)" />\n        <span><b>${g.title}</b></span>\n      </span>\n      <span style="color:#64748b; font-size:0.74rem;">${g.members_count || \'\'}</span>\n    </label>\n  `).join(\'\');\n}\n\nfunction onToggleGC(id, checked) {\n  if (checked) selectedIds.add(id);\n  else selectedIds.delete(id);\n  document.getElementById(\'selCount\').textContent = selectedIds.size;\n}\n\nfunction selectAllGCs(all) {\n  selectedIds.clear();\n  if (all) groupsData.forEach(g => selectedIds.add(g.id));\n  renderGroups();\n}\n\nasync function loadGroups() {\n  const r = await fetch(\'/api/groups\');\n  const d = await r.json();\n  if (!d.ok) { toast(d.error || \'Failed to load GCs\', \'err\'); return; }\n  groupsData = d.groups || [];\n  renderGroups();\n}\n\nasync function sendOtp() {\n  const phone = document.getElementById(\'phoneInp\').value.trim();\n  const btn = document.getElementById(\'sendOtpBtn\');\n  btn.disabled = true; btn.textContent = \'Sending OTP...\';\n  try {\n    const r = await fetch(\'/api/auth/send_code\', {\n      method: \'POST\', headers: {\'Content-Type\': \'application/json\'},\n      body: JSON.stringify({phone})\n    });\n    const d = await r.json();\n    toast(d.ok ? d.message : d.error, d.ok ? \'ok\' : \'err\');\n  } finally {\n    btn.disabled = false; btn.textContent = \'Send OTP Code\';\n  }\n}\n\nasync function verifyOtp() {\n  const code = document.getElementById(\'codeInp\').value.trim();\n  const password = document.getElementById(\'passInp\').value.trim();\n  const btn = document.getElementById(\'verifyOtpBtn\');\n  btn.disabled = true; btn.textContent = \'Verifying...\';\n  try {\n    const r = await fetch(\'/api/auth/verify_code\', {\n      method: \'POST\', headers: {\'Content-Type\': \'application/json\'},\n      body: JSON.stringify({code, password})\n    });\n    const d = await r.json();\n    if (d.ok) {\n      toast(d.message, \'ok\');\n      document.getElementById(\'codeInp\').value = \'\';\n      document.getElementById(\'passInp\').value = \'\';\n      await syncState();\n    } else {\n      toast(d.error, \'err\');\n    }\n  } finally {\n    btn.disabled = false; btn.textContent = \'Verify & Open Studio\';\n  }\n}\n\nasync function logoutAccount() {\n  const r = await fetch(\'/api/auth/logout\', {method: \'POST\'});\n  const d = await r.json();\n  toast(d.message || \'Signed out\', \'info\');\n  wasAuthorized = false;\n  syncState();\n}\n\nasync function startCampaign() {\n  if (!selectedIds.size) { toast(\'Pehle kam se kam 1 GC select karein\', \'err\'); return; }\n  const r = await fetch(\'/api/start_campaign\', {\n    method: \'POST\', headers: {\'Content-Type\': \'application/json\'},\n    body: JSON.stringify({\n      group_ids: Array.from(selectedIds),\n      messages: templates,\n      per_gc_limit: document.getElementById(\'perGcInp\').value,\n      contact_delay: document.getElementById(\'contactDelayInp\').value,\n      delay_value: document.getElementById(\'delayValInp\').value,\n      delay_unit: document.getElementById(\'delayUnitSel\').value,\n      typing_sim: document.getElementById(\'typingChk\').checked\n    })\n  });\n  const d = await r.json();\n  toast(d.ok ? d.message : d.error, d.ok ? \'ok\' : \'err\');\n  syncState();\n}\n\nasync function stopCampaign() {\n  const r = await fetch(\'/api/stop_campaign\', {method: \'POST\'});\n  const d = await r.json();\n  toast(d.message, \'info\');\n  syncState();\n}\n\nasync function resetHistory() {\n  const r = await fetch(\'/api/reset_history\', {method: \'POST\'});\n  const d = await r.json();\n  toast(d.message, \'ok\');\n  syncState();\n}\n\nasync function syncState() {\n  try {\n    const r = await fetch(\'/api/status\');\n    const d = await r.json();\n\n    const loginView = document.getElementById(\'loginView\');\n    const studioView = document.getElementById(\'studioView\');\n\n    if (d.authorized) {\n      loginView.classList.add(\'hidden\');\n      studioView.classList.remove(\'hidden\');\n      document.getElementById(\'sessionBadge\').textContent = `${d.user.name || \'Connected\'} (+${d.user.phone})`;\n      if (!wasAuthorized) {\n        wasAuthorized = true;\n        loadGroups();\n      }\n    } else {\n      studioView.classList.add(\'hidden\');\n      loginView.classList.remove(\'hidden\');\n      wasAuthorized = false;\n      return;\n    }\n\n    document.getElementById(\'kContacts\').textContent = d.stats.contacts_added;\n    document.getElementById(\'kSent\').textContent = d.stats.round_sent;\n    document.getElementById(\'kEver\').textContent = d.stats.ever_sent;\n\n    const w = d.worker;\n    document.getElementById(\'kGC\').textContent = `${w.gc_index} / ${w.gc_total}`;\n    document.getElementById(\'stageBadge\').textContent = w.stage || \'Idle\';\n    document.getElementById(\'liveStatus\').textContent = `Status: ${w.status_text}`;\n    document.getElementById(\'startBtn\').disabled = Boolean(w.running);\n    document.getElementById(\'stopBtn\').disabled = !w.running;\n\n    const q = d.queue || [];\n    document.getElementById(\'qCount\').textContent = q.length;\n    document.getElementById(\'queueBox\').innerHTML = !q.length\n      ? \'<div style="padding:10px; color:#94a3b8; font-size:0.8rem;">No users picked yet.</div>\'\n      : q.map((u, idx) => `\n        <div class="item-row">\n          <span>${idx + 1}. <b>@${u.username}</b> <span style="color:#94a3b8;">(${u.first_name})</span></span>\n          <span class="st-${u.status}">${u.status}</span>\n        </div>\n      `).join(\'\');\n\n    const logs = w.logs || [];\n    if (logs.length) {\n      document.getElementById(\'streamBox\').innerHTML = logs.map(l =>\n        `<div class="log-line log-${l.level}">[${l.ts}] ${l.msg}</div>`\n      ).join(\'\');\n    }\n  } catch (e) {}\n}\n\nrenderTemplates();\nsyncState();\nsetInterval(syncState, 2000);\n</script>\n</body>\n</html>'
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=PORT, debug=False)
