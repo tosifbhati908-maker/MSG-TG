@@ -37,7 +37,7 @@ from flask import (
     url_for,
 )
 
-# ── Indian Timezone Engine (Clean AM/PM Output) ──────────────
+# ── Indian Timezone Engine ────────────────────────────────────
 INDIA_TZ = timezone(timedelta(hours=5, minutes=30))
 
 
@@ -57,7 +57,7 @@ def fmt_full_ampm(dt: datetime | None) -> str:
     return dt.astimezone(INDIA_TZ).strftime("%d %b %Y, %I:%M:%S %p")
 
 
-# ── Persistent Storage (Survives Restarts & Page Re-opens) ───
+# ── Persistent Storage (Zero SQLite Session File Lock) ────────
 def resolve_data_dir() -> str:
     candidates = []
     env_dir = os.getenv("DATA_DIR")
@@ -78,7 +78,6 @@ def resolve_data_dir() -> str:
 
 
 DATA_DIR = resolve_data_dir()
-SESSION_PATH = str(Path(DATA_DIR) / ".tg_dm_liquid_session")
 SESSION_STR_FILE = str(Path(DATA_DIR) / ".tg_dm_string_session")
 DB_PATH = str(Path(DATA_DIR) / "dm_liquid_studio.db")
 
@@ -93,7 +92,7 @@ def save_string_session_backup(client: TelegramClient):
         pass
 
 
-def load_string_session_backup() -> str | None:
+def load_string_session_backup() -> str:
     env_ss = (os.environ.get("TG_SESSION_STRING") or "").strip()
     if env_ss:
         return env_ss
@@ -105,22 +104,13 @@ def load_string_session_backup() -> str | None:
                     return val
     except Exception:
         pass
-    return None
+    return ""
 
 
-def build_tg_client() -> TelegramClient:
-    saved_ss = load_string_session_backup()
-    if saved_ss:
-        return TelegramClient(
-            StringSession(saved_ss),
-            _API_ID,
-            _API_HASH,
-            device_model="Samsung SM-S928B",
-            system_version="Android 14",
-            app_version="11.4.2",
-        )
+def build_tg_client(fresh: bool = False) -> TelegramClient:
+    saved_ss = "" if fresh else load_string_session_backup()
     return TelegramClient(
-        SESSION_PATH,
+        StringSession(saved_ss),
         _API_ID,
         _API_HASH,
         device_model="Samsung SM-S928B",
@@ -129,9 +119,15 @@ def build_tg_client() -> TelegramClient:
     )
 
 
-# ── SQLite State & Deduplication ──────────────────────────────
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
+    return conn
+
+
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db()
     c = conn.cursor()
     c.execute(
         """
@@ -152,7 +148,7 @@ init_db()
 
 
 def db_get_messaged_ids() -> set[int]:
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db()
     c = conn.cursor()
     c.execute("SELECT user_id FROM messaged_users")
     res = {int(r[0]) for r in c.fetchall()}
@@ -161,7 +157,7 @@ def db_get_messaged_ids() -> set[int]:
 
 
 def db_mark_messaged(user_id: int, username: str, first_name: str, source_gc: str):
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db()
     c = conn.cursor()
     c.execute(
         "INSERT OR IGNORE INTO messaged_users (user_id, username, first_name, source_gc, sent_at) VALUES (?, ?, ?, ?, ?)",
@@ -172,7 +168,7 @@ def db_mark_messaged(user_id: int, username: str, first_name: str, source_gc: st
 
 
 def db_clear_messaged():
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db()
     c = conn.cursor()
     c.execute("DELETE FROM messaged_users")
     conn.commit()
@@ -180,7 +176,7 @@ def db_clear_messaged():
 
 
 def db_ever_sent_count() -> int:
-    conn = sqlite3.connect(DB_PATH)
+    conn = get_db()
     c = conn.cursor()
     c.execute("SELECT COUNT(*) FROM messaged_users")
     val = int(c.fetchone()[0] or 0)
@@ -520,7 +516,7 @@ async def run_contact_and_dm_pipeline(
             if ST.stopped:
                 break
 
-            # ── STAGE 2: MESSAGE ADDED CONTACTS (1 MIN GAP) ───────
+            # ── STAGE 2: MESSAGE ADDED CONTACTS ───────────────────
             with ST._lk:
                 ST.stage = "Stage 2: Messaging Contacts"
 
@@ -773,11 +769,6 @@ textarea{resize:vertical;min-height:92px;line-height:1.5}
 .gc-title{font-weight:650;font-size:13px;color:#f3f6ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gc-type{font-size:10px;color:#a5b4cc;letter-spacing:.5px;text-transform:uppercase}
 
-.tpl-item{
-  display:flex;align-items:center;justify-content:space-between;gap:10px;
-  padding:9px 12px;border-radius:13px;border:1px solid rgba(255,255,255,.14);
-  background:rgba(255,255,255,.04);margin-bottom:7px;font-size:12.5px;
-}
 .scroll-pane{
   max-height:330px;overflow-y:auto;border-radius:16px;
   border:1px solid rgba(255,255,255,.12);background:rgba(6,10,18,.55);padding:8px;
@@ -929,7 +920,6 @@ DASHBOARD_HTML = BASE_HTML.replace(
   <div class="system-state" id="coreBadge">{% if running %}{% if paused %}⏸ PAUSED{% else %}● ACTIVE{% endif %}{% else %}● READY{% endif %}</div>
 </section>
 
-<!-- KPI Cards -->
 <div class="kpi-grid">
   <div class="kpi-card">
     <div class="kpi-title">Contacts Synced</div>
@@ -1097,7 +1087,7 @@ Hey {name}, @tosifnetworkgc 𝗝𝗢𝗜𝗡 𝗖𝗛𝗔𝗧 𝗚𝗥𝗢𝗨�
 
     <div class="row" style="margin-top:16px">
       <button class="btn btn-green" {% if not groups %}disabled{% endif %}>Start Contact Sync &amp; DM →</button>
-      <form method="post" action="/dm/reset-history" style="margin:0"><button type="submit" formaction="/dm/reset-history" class="btn btn-ghost btn-sm">Reset Seen History ({{ snap.ever_sent }})</button></form>
+      <button type="submit" formaction="/dm/reset-history" formnovalidate class="btn btn-ghost btn-sm">Reset Seen History ({{ snap.ever_sent }})</button>
     </div>
   </form>
 </div>
@@ -1239,7 +1229,7 @@ def handle_unexpected_error(err):
     return render_template_string(LOGIN_HTML, error=f"Handled Error: {msg}"), 200
 
 
-# ── Routes: Dashboard Login (30-Day Persistent Cookie) ────────
+# ── Routes: Dashboard Login ───────────────────────────────────
 @app.route("/", methods=["GET"])
 @require_login
 def index():
@@ -1281,15 +1271,22 @@ def tg_phone():
     phone = request.form.get("phone", "").strip()
     try:
         loop = get_loop()
-        client = build_tg_client()
-        asyncio.run_coroutine_threadsafe(client.connect(), loop).result(timeout=20)
 
         async def _send_code():
+            global _client
+            if _client is not None:
+                try:
+                    await _client.disconnect()
+                except Exception:
+                    pass
+                _client = None
+            client = build_tg_client(fresh=True)
+            await client.connect()
             result = await client.send_code_request(phone)
+            _client = client
             return result.phone_code_hash
 
         ph = asyncio.run_coroutine_threadsafe(_send_code(), loop).result(timeout=20)
-        _client = client
         session["tg_phone"] = phone
         session["tg_ph"] = ph
         return render_template_string(TG_LOGIN_HTML, step="otp", error=None)
@@ -1305,13 +1302,13 @@ def tg_qr_start():
 
         async def _begin_qr():
             global _client, _qr_task, _qr_state
-            old = _client
-            if old and old.is_connected():
+            if _client is not None:
                 try:
-                    await old.disconnect()
+                    await _client.disconnect()
                 except Exception:
                     pass
-            client = build_tg_client()
+                _client = None
+            client = build_tg_client(fresh=True)
             await client.connect()
             qr_login = await client.qr_login()
             _client = client
@@ -1443,14 +1440,13 @@ def dashboard():
     running = is_worker_running()
     error = request.args.get("error")
 
-    if not client:
+    if not client and load_string_session_backup():
         try:
             loop = get_loop()
-            candidate = build_tg_client()
+            candidate = build_tg_client(fresh=False)
             asyncio.run_coroutine_threadsafe(candidate.connect(), loop).result(timeout=15)
             is_auth = asyncio.run_coroutine_threadsafe(candidate.is_user_authorized(), loop).result(timeout=10)
             if is_auth:
-                save_string_session_backup(candidate)
                 _client = candidate
                 client = candidate
         except Exception:
