@@ -57,7 +57,7 @@ def fmt_full_ampm(dt: datetime | None) -> str:
     return dt.astimezone(INDIA_TZ).strftime("%d %b %Y, %I:%M:%S %p")
 
 
-# ── Persistent Storage (Zero SQLite Session File Lock) ────────
+# ── Persistent Storage (Zero Session Lock & Auto-Restore) ─────
 def resolve_data_dir() -> str:
     candidates = []
     env_dir = os.getenv("DATA_DIR")
@@ -200,7 +200,7 @@ def make_session_permanent():
     session.permanent = True
 
 
-# ── Global Asyncio Loop + Client ──────────────────────────────
+# ── Global Asyncio Loop + Persistent Client Loader ────────────
 _loop: asyncio.AbstractEventLoop | None = None
 _client: TelegramClient | None = None
 _worker_task: asyncio.Task | None = None
@@ -222,6 +222,33 @@ def start_bg_loop():
 
 
 start_bg_loop()
+
+
+async def ensure_authorized_client() -> TelegramClient | None:
+    global _client
+    if _client is not None:
+        try:
+            if not _client.is_connected():
+                await _client.connect()
+            if await _client.is_user_authorized():
+                save_string_session_backup(_client)
+                return _client
+        except Exception:
+            _client = None
+
+    saved_ss = load_string_session_backup()
+    if not saved_ss:
+        return None
+
+    try:
+        candidate = build_tg_client(fresh=False)
+        await candidate.connect()
+        if await candidate.is_user_authorized():
+            _client = candidate
+            return candidate
+    except Exception:
+        pass
+    return None
 
 
 # ── Polymorphic Anti-Spam Encoder ─────────────────────────────
@@ -890,7 +917,7 @@ TG_LOGIN_HTML = BASE_HTML.replace(
 <div class="card" style="max-width:520px;margin:20px auto"><div class="section-tag">TELEGRAM ACCOUNT</div><h2>Sign in</h2>{% if error %}<div class="alert">{{ error }}</div>{% endif %}
 <div class="auth-switch"><button type="button" id="otpTab" class="active" onclick="showAuth('otp')">Phone number</button><button type="button" id="qrTab" onclick="showAuth('qr')">QR code</button></div>
 <div id="otpPanel">{% if step == 'phone' %}<form method="post" action="/tg/phone"><label>PHONE NUMBER</label><input type="tel" name="phone" placeholder="+91XXXXXXXXXX" autofocus required><button class="btn" style="width:100%;margin-top:16px">Continue</button></form>{% endif %}
-{% if step == 'otp' %}<form method="post" action="/tg/otp"><label>LOGIN CODE</label><input type="text" name="otp" inputmode="numeric" placeholder="Enter Telegram code" required><button class="btn" style="width:100%;margin-top:14px">Verify code</button></form>{% endif %}</div>
+{% if step == 'otp' %}<form method="post" action="/tg/otp"><label>LOGIN CODE (DO NOT PASTE IN TELEGRAM CHAT)</label><input type="text" name="otp" inputmode="numeric" placeholder="Enter fresh 5-digit code" required><button class="btn" style="width:100%;margin-top:14px">Verify code</button></form><div style="margin-top:10px;text-align:center"><a href="/tg/login?step=phone" class="muted" style="font-size:12px">Code expired? Request a fresh OTP →</a></div>{% endif %}</div>
 <div id="qrPanel" class="hidden"><div class="qr-panel"><div class="qr-frame"><div id="qrPlaceholder" class="qr-placeholder">Tap below to generate QR</div><img id="qrImage" class="hidden" alt="Telegram login QR code"></div><p id="qrStatus" class="qr-note">Open Telegram on your phone, then scan the QR code from Settings → Devices.</p><button class="btn" type="button" id="qrStart" onclick="startQR()">Generate QR code</button></div></div>
 {% if step == '2fa' %}<div class="rule"></div><form method="post" action="/tg/2fa"><label>TWO-STEP VERIFICATION PASSWORD</label><input type="password" name="pw" autofocus required><button class="btn" style="width:100%;margin-top:14px">Verify account</button></form>{% endif %}
 </div>
@@ -1433,40 +1460,22 @@ def is_worker_running() -> bool:
 @app.route("/dashboard")
 @require_login
 def dashboard():
-    global _client
-    client = get_client()
     me_str = None
     groups = []
     running = is_worker_running()
     error = request.args.get("error")
 
-    if not client and load_string_session_backup():
-        try:
-            loop = get_loop()
-            candidate = build_tg_client(fresh=False)
-            asyncio.run_coroutine_threadsafe(candidate.connect(), loop).result(timeout=15)
-            is_auth = asyncio.run_coroutine_threadsafe(candidate.is_user_authorized(), loop).result(timeout=10)
-            if is_auth:
-                _client = candidate
-                client = candidate
-        except Exception:
-            pass
-
-    if client:
-        try:
-            loop = get_loop()
-            if not client.is_connected():
-                asyncio.run_coroutine_threadsafe(client.connect(), loop).result(timeout=15)
-            is_auth = asyncio.run_coroutine_threadsafe(client.is_user_authorized(), loop).result(timeout=10)
-            if is_auth:
-                save_string_session_backup(client)
-                me_str = asyncio.run_coroutine_threadsafe(_get_me(client), loop).result(timeout=10)
-                if not running:
-                    raw = asyncio.run_coroutine_threadsafe(fetch_groups(client), loop).result(timeout=30)
-                    groups = [{"id": g["id"], "name": g["name"], "type": g["type"]} for g in raw]
-                    app.config["_groups_cache"] = {g["id"]: g for g in raw}
-        except Exception as e:
-            error = str(e)
+    try:
+        loop = get_loop()
+        client = asyncio.run_coroutine_threadsafe(ensure_authorized_client(), loop).result(timeout=20)
+        if client:
+            me_str = asyncio.run_coroutine_threadsafe(_get_me(client), loop).result(timeout=10)
+            if not running:
+                raw = asyncio.run_coroutine_threadsafe(fetch_groups(client), loop).result(timeout=30)
+                groups = [{"id": g["id"], "name": g["name"], "type": g["type"]} for g in raw]
+                app.config["_groups_cache"] = {g["id"]: g for g in raw}
+    except Exception as e:
+        error = str(e)
 
     return render_template_string(
         DASHBOARD_HTML,
@@ -1489,7 +1498,8 @@ def dm_refresh():
 @require_login
 def dm_start():
     global _worker_task
-    client = get_client()
+    loop = get_loop()
+    client = asyncio.run_coroutine_threadsafe(ensure_authorized_client(), loop).result(timeout=20)
     if not client:
         return redirect(url_for("dashboard") + "?error=Not+connected+to+Telegram")
 
@@ -1515,16 +1525,20 @@ def dm_start():
     use_polymorphic = bool(request.form.get("use_polymorphic"))
 
     cache = app.config.get("_groups_cache", {})
+    if not cache:
+        raw = asyncio.run_coroutine_threadsafe(fetch_groups(client), loop).result(timeout=30)
+        cache = {g["id"]: g for g in raw}
+        app.config["_groups_cache"] = cache
+
     selected_groups = [cache[int(g)] for g in gids if int(g) in cache]
     if not selected_groups:
-        return redirect(url_for("dashboard") + "?error=Selected+GCs+expired,+please+refresh")
+        return redirect(url_for("dashboard") + "?error=Selected+GCs+not+found,+please+refresh")
 
     if is_worker_running() and _worker_task is not None:
         ST.stopped = True
-        get_loop().call_soon_threadsafe(_worker_task.cancel)
+        loop.call_soon_threadsafe(_worker_task.cancel)
 
     ST.reset(gc_total=len(selected_groups))
-    loop = get_loop()
 
     async def _launch():
         return asyncio.create_task(
