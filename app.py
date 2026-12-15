@@ -222,33 +222,6 @@ def db_mark_added_gc(user_id: int, username: str, target_gc: str):
     conn.close()
 
 
-def db_get_added_gc_ids(target_gc: str | None = None) -> set[int]:
-    conn = get_db()
-    c = conn.cursor()
-    if target_gc:
-        c.execute("SELECT user_id FROM added_to_gc_users WHERE target_gc = ?", (target_gc,))
-    else:
-        c.execute("SELECT user_id FROM added_to_gc_users")
-    res = {int(r[0]) for r in c.fetchall()}
-    conn.close()
-    return res
-
-
-async def db_get_already_in_gc_ids(client: TelegramClient, target_gc_entity) -> set[int]:
-    """
-    Returns user IDs already present in `target_gc_entity` (from live participant roster
-    plus local DB record) so already-added users never show up again for that GC.
-    """
-    ids: set[int] = set()
-    try:
-        participants = await client.get_participants(target_gc_entity, limit=2000)
-        for u in participants:
-            if getattr(u, "id", None) is not None:
-                ids.add(int(u.id))
-    except Exception:
-        pass
-    return ids
-
 # ── Creds & Flask Setup ───────────────────────────────────────
 _API_ID = int(os.environ.get("TG_API_ID", "2040"))
 _API_HASH = os.environ.get("TG_API_HASH", "b18441a1ff607e10a989891a5462e627")
@@ -491,20 +464,12 @@ async def fetch_saved_contacts_list(client: TelegramClient) -> list[dict]:
     return contacts
 
 
-async def fetch_lifetime_dm_chat_users(
-    client: TelegramClient,
-    target_gc: str | None = None,
-    target_gc_entity=None,
-) -> list[dict]:
+async def fetch_lifetime_dm_chat_users(client: TelegramClient) -> list[dict]:
     """
     Fetches ALL lifetime private DM chats (limit=None) so every person you have ever
-    chatted with in DMs appears in the list, excluding users already in `𝐍𝐀𝐑𝐔𝐓𝐎 𝐁𝐆𝐌𝐈 𝐆𝐂 🫀` / target GC.
+    chatted with in DMs appears in the list, ready to message or add to a GC.
     """
     dialogs = await client.get_dialogs(limit=None)
-    added_ids = db_get_added_gc_ids(target_gc)
-    if target_gc_entity is not None:
-        live_member_ids = await db_get_already_in_gc_ids(client, target_gc_entity)
-        added_ids = added_ids | live_member_ids
     dm_users = []
     seen_uids: set[int] = set()
     for d in dialogs:
@@ -514,7 +479,7 @@ async def fetch_lifetime_dm_chat_users(
         if getattr(ent, "bot", False) or getattr(ent, "deleted", False) or getattr(ent, "is_self", False):
             continue
         uid = int(ent.id)
-        if uid in seen_uids or uid in added_ids:
+        if uid in seen_uids:
             continue
         seen_uids.add(uid)
         uname = (getattr(ent, "username", None) or "").strip()
@@ -805,69 +770,6 @@ async def send_dm_batch_with_failover(
     return cur_slot, cur_client
 
 
-async def fetch_10_random_chat_messages_for_reply(
-    client: TelegramClient, group: dict, count: int, me_id: int
-) -> list[dict]:
-    """
-    Scans recent/historical chat messages in `group`, picks up to `count` (default 10)
-    random genuine users (excluding bots, deleted accounts, admins, and self) along
-    with each user's specific chat message ID so we can reply 1-by-1 to their chat.
-    """
-    entity = group["entity"]
-    admin_ids: set[int] = {me_id}
-
-    if isinstance(entity, Channel):
-        try:
-            adm = await client(
-                GetParticipantsRequest(channel=entity, filter=ChannelParticipantsAdmins(), offset=0, limit=100, hash=0)
-            )
-            for u in getattr(adm, "users", []):
-                admin_ids.add(int(u.id))
-        except Exception:
-            pass
-
-    by_user: dict[int, dict] = {}
-    async for msg in client.iter_messages(entity, limit=1200):
-        if ST.stopped:
-            break
-        if not getattr(msg, "id", None):
-            continue
-        sender = getattr(msg, "sender", None)
-        if sender is None:
-            try:
-                sender = await msg.get_sender()
-            except Exception:
-                sender = None
-        if not isinstance(sender, User):
-            continue
-        if (
-            getattr(sender, "bot", False)
-            or getattr(sender, "deleted", False)
-            or getattr(sender, "scam", False)
-            or getattr(sender, "fake", False)
-        ):
-            continue
-        uid = int(sender.id)
-        if uid in admin_ids or uid in by_user:
-            continue
-        uname = (getattr(sender, "username", None) or "").strip()
-        fname = (getattr(sender, "first_name", None) or "").strip() or uname or f"User_{uid}"
-        by_user[uid] = {
-            "uid": uid,
-            "username": uname or f"id_{uid}",
-            "first_name": fname,
-            "name": f"{fname} {(getattr(sender, 'last_name', None) or '').strip()}".strip(),
-            "msg_id": int(msg.id),
-            "snippet": (getattr(msg, "message", None) or "").strip()[:36],
-        }
-        if len(by_user) >= count * 4:
-            break
-
-    pool = list(by_user.values())
-    random.shuffle(pool)
-    return pool[:count]
-
-
 async def run_multi_gc_tagger_pipeline(
     start_slot: int,
     start_client: TelegramClient,
@@ -882,7 +784,6 @@ async def run_multi_gc_tagger_pipeline(
     cur_client = start_client
     round_num = 0
 
-    per_reply_wait_sec = 30
     try:
         me = await cur_client.get_me()
         me_id = int(me.id)
@@ -901,105 +802,92 @@ async def run_multi_gc_tagger_pipeline(
                     ST.step_index = g_idx
                     ST.step_total = len(selected_groups)
                     ST.current_target = gname
-                    ST.stage = f"Round #{round_num}: Replying 1-by-1 in {gname}"
+                    ST.stage = f"Round #{round_num}: Reply-Tagging in {gname}"
 
-                picked = await fetch_10_random_chat_messages_for_reply(cur_client, grp, tag_count, me_id)
+                picked, reply_id = await fetch_random_gc_members_and_reply_target(cur_client, grp, tag_count, me_id)
 
                 if ST.stopped:
                     break
                 if not picked:
-                    ST.log(f"No chat users found in '{gname}'. Next GC...", "warn")
+                    ST.log(f"No members found in '{gname}'. Next GC...", "warn")
                     continue
 
                 ST.set_users(
                     [
                         {
                             "uid": m["uid"],
-                            "username": m["username"],
+                            "username": m["username"] or f"id_{m['uid']}",
                             "name": m["name"],
-                            "col1_init": f"Msg #{m['msg_id']}",
+                            "col1_init": "Reply Tag",
                             "col2_init": "Queued",
                         }
                         for m in picked
                     ]
                 )
 
-                for r_idx, m in enumerate(picked, start=1):
-                    if ST.stopped:
+                mention_tags = []
+                for m in picked:
+                    label = ("@" + m["username"]) if m["username"] else html_escape(m["first_name"])
+                    mention_tags.append(f'<a href="tg://user?id={m["uid"]}">{label}</a>')
+
+                safe_body = html_escape(base_message)
+                full_html_msg = f"{safe_body}\n\n{' '.join(mention_tags)}"
+
+                for attempt in range(2):
+                    try:
+                        if use_typing:
+                            try:
+                                await cur_client(SetTypingRequest(peer=g_ent, action=SendMessageTypingAction()))
+                                await wait_interruptible(random.uniform(1.0, 2.0))
+                            except Exception:
+                                pass
+
+                        if ST.stopped:
+                            break
+
+                        await cur_client.send_message(
+                            g_ent,
+                            full_html_msg,
+                            reply_to=reply_id,
+                            parse_mode="html",
+                            link_preview=False,
+                        )
+                        for m in picked:
+                            ST.update_user(m["uid"], col2="Reply Tagged")
+                        ST.log(
+                            f"[Acc #{cur_slot} | GC {g_idx}/{len(selected_groups)}] Reply-tagged {len(picked)} members in '{gname}'!",
+                            "ok",
+                        )
                         break
-                    while ST.paused and not ST.stopped:
-                        await asyncio.sleep(0.5)
 
-                    reply_text = (
-                        base_message.replace("{name}", m["first_name"])
-                        .replace("{username}", "@" + m["username"] if not m["username"].startswith("id_") else m["first_name"])
-                    )
+                    except (errors.FloodWaitError, errors.PeerFloodError) as lim_err:
+                        wait_s = getattr(lim_err, "seconds", 0)
+                        alt = get_other_connected_slot(cur_slot)
+                        if alt is not None and attempt == 0:
+                            cur_slot, cur_client = alt
+                            with ST._lk:
+                                ST.active_slot = cur_slot
+                            ST.log(f"Limit hit -> Switched to Account #{cur_slot}!", "warn")
+                            continue
+                        if isinstance(lim_err, errors.FloodWaitError) and wait_s > 0:
+                            w = int(wait_s) + 4
+                            ST.log(f"FloodWait ({wait_s}s) in '{gname}' — waiting {w}s...", "warn")
+                            await wait_interruptible(w)
+                        else:
+                            ST.log(f"Skipped '{gname}' due to rate limit.", "warn")
+                        break
 
-                    for attempt in range(2):
-                        try:
-                            if use_typing:
-                                try:
-                                    await cur_client(SetTypingRequest(peer=g_ent, action=SendMessageTypingAction()))
-                                    await wait_interruptible(random.uniform(0.8, 1.5))
-                                except Exception:
-                                    pass
-
-                            if ST.stopped:
-                                break
-
-                            await cur_client.send_message(
-                                g_ent,
-                                reply_text,
-                                reply_to=m["msg_id"],
-                                link_preview=False,
-                            )
-                            ST.update_user(m["uid"], col2="Replied")
-                            ST.log(
-                                f"[Acc #{cur_slot} | {gname} | Reply {r_idx}/{len(picked)}] Replied to @{m['username']}'s chat",
-                                "ok",
-                            )
-                            break
-
-                        except (errors.FloodWaitError, errors.PeerFloodError) as lim_err:
-                            wait_s = getattr(lim_err, "seconds", 0)
-                            alt = get_other_connected_slot(cur_slot)
-                            if alt is not None and attempt == 0:
-                                cur_slot, cur_client = alt
-                                with ST._lk:
-                                    ST.active_slot = cur_slot
-                                ST.log(f"Limit hit -> Switched to Account #{cur_slot}!", "warn")
-                                continue
-                            if isinstance(lim_err, errors.FloodWaitError) and wait_s > 0:
-                                w = int(wait_s) + 4
-                                ST.update_user(m["uid"], col2="Skipped")
-                                ST.log(f"FloodWait ({wait_s}s) — waiting {w}s...", "warn")
-                                await wait_interruptible(w)
-                            else:
-                                ST.update_user(m["uid"], col2="Skipped")
-                                ST.log(f"Skipped reply to @{m['username']} (rate limit).", "warn")
-                            break
-
-                        except (errors.ChatWriteForbiddenError, errors.UserBannedInChannelError, errors.ChatRestrictedError):
+                    except (errors.ChatWriteForbiddenError, errors.UserBannedInChannelError, errors.ChatRestrictedError):
+                        for m in picked:
                             ST.update_user(m["uid"], col2="Skipped")
-                            ST.log(f"Skipped '{gname}' (Chat write restricted).", "warn")
-                            break
-
-                        except Exception as ex:
-                            ST.update_user(m["uid"], col2="Failed")
-                            ST.log(f"Reply failed @{m['username']}: {str(ex)[:55]}", "err")
-                            break
-
-                    if ST.stopped:
+                        ST.log(f"Skipped '{gname}' (Chat muted).", "warn")
                         break
 
-                    # Wait 30 seconds after every individual reply
-                    if r_idx < len(picked):
-                        with ST._lk:
-                            ST.next_send_dt = now_india() + timedelta(seconds=per_reply_wait_sec)
-                        ST.log(f"Waiting {per_reply_wait_sec}s before next reply in '{gname}'...", "info")
-                        await wait_interruptible(per_reply_wait_sec)
-                        with ST._lk:
-                            ST.next_send_dt = None
+                    except Exception as ex:
+                        for m in picked:
+                            ST.update_user(m["uid"], col2="Failed")
+                        ST.log(f"Error in '{gname}': {str(ex)[:60]}", "err")
+                        break
 
                 if ST.stopped:
                     break
@@ -1201,15 +1089,11 @@ async def run_chat_users_to_gc_pipeline(
             ST.current_target = g_name
             ST.stage = f"Adding Chat Users -> {g_name}"
 
-        already_added_for_gc = db_get_added_gc_ids(g_name)
         for idx, u in enumerate(chat_targets, start=1):
             if ST.stopped:
                 break
             while ST.paused and not ST.stopped:
                 await asyncio.sleep(0.5)
-            if int(u["uid"]) in already_added_for_gc:
-                ST.update_user(u["uid"], col2="Added to GC")
-                continue
 
             try:
                 user_peer = u["entity"]
@@ -1666,7 +1550,7 @@ DASHBOARD_HTML = BASE_HTML.replace(
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><b>@{{ u.username }}</b> <span class="muted">({{ u.name }})</span></span>
               <span style="flex-shrink:0">
                 <span class="pill-tag {{ 'pill-ok' if u.col1 in ['Added','Mutual','Reply Tag'] else '' }}">{{ u.col1 }}</span>
-                <span class="pill-tag {{ 'pill-ok' if u.col2 in ['Sent','Added to GC','Replied'] else ('pill-warn' if u.col2 in ['Skipped','Privacy Block','Invite Sent'] else ('pill-err' if u.col2 == 'Failed' else '')) }}">{{ u.col2 }}</span>
+                <span class="pill-tag {{ 'pill-ok' if u.col2 in ['Sent','Added to GC','Reply Tagged'] else ('pill-warn' if u.col2 in ['Skipped','Privacy Block','Invite Sent'] else ('pill-err' if u.col2 == 'Failed' else '')) }}">{{ u.col2 }}</span>
               </span>
             </div>
             {% endfor %}
@@ -1688,8 +1572,8 @@ DASHBOARD_HTML = BASE_HTML.replace(
     <section id="view1" class="{{ '' if active_tab == '1' else 'hidden' }}">
       <div class="card">
         <div class="section-tag">TOOL 01 · MULTI-GC REPLY TAGGER</div>
-        <h2>Reply 1-by-1 to 10 Random Chat Users Per Group (30s Gap)</h2>
-        <p class="hint" style="margin-bottom:10px">Har selected GC ke 10 random users ki chat par <b>1/1 Reply</b> karega (har reply ke baad <b>30s wait</b>), phir agli GC mein jayega.</p>
+        <h2>Reply &amp; Tag 10 Random Members Per Group</h2>
+        <p class="hint" style="margin-bottom:10px">Har selected GC ke recent message par <b>Reply karke</b> 10 random members ko tag karega, phir 1 minute baad agli GC mein jayega.</p>
 
         {% if not (me1 or me2) %}
           <div class="alert">Pehle Tab <b>5. Accounts</b> mein Telegram account connect karein.</div>
@@ -1765,7 +1649,7 @@ DASHBOARD_HTML = BASE_HTML.replace(
           </div>
 
           <div class="row" style="margin-top:14px">
-            <button class="btn btn-gold" style="width:100%" {% if not groups %}disabled{% endif %}>Start 1-by-1 Reply →</button>
+            <button class="btn btn-gold" style="width:100%" {% if not groups %}disabled{% endif %}>Start Reply-Tagger →</button>
           </div>
         </form>
         {% endif %}
@@ -2211,7 +2095,7 @@ setInterval(async () => {
       document.getElementById('liveUserCount').textContent = s.users.length;
       uBox.innerHTML = s.users.map(u => {
         const c1Cls = ['Added','Mutual','Reply Tag'].includes(u.col1) ? 'pill-ok' : '';
-        const c2Cls = ['Sent','Added to GC','Replied'].includes(u.col2) ? 'pill-ok' : (['Skipped','Privacy Block','Invite Sent'].includes(u.col2) ? 'pill-warn' : (u.col2 === 'Failed' ? 'pill-err' : ''));
+        const c2Cls = ['Sent','Added to GC','Reply Tagged'].includes(u.col2) ? 'pill-ok' : (['Skipped','Privacy Block','Invite Sent'].includes(u.col2) ? 'pill-warn' : (u.col2 === 'Failed' ? 'pill-err' : ''));
         return `<div class="u-row"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><b>@${u.username}</b> <span class="muted">(${u.name})</span></span><span style="flex-shrink:0"><span class="pill-tag ${c1Cls}">${u.col1}</span> <span class="pill-tag ${c2Cls}">${u.col2}</span></span></div>`;
       }).join('');
     }
@@ -2492,15 +2376,7 @@ def dashboard():
             ]
             app.config["_contacts_cache"] = {x["uid"]: x for x in raw_c}
 
-            default_target_gc = raw_g[0] if raw_g else None
-            raw_dm = asyncio.run_coroutine_threadsafe(
-                fetch_lifetime_dm_chat_users(
-                    primary_c,
-                    default_target_gc["name"] if default_target_gc else None,
-                    default_target_gc["entity"] if default_target_gc else None,
-                ),
-                loop,
-            ).result(timeout=60)
+            raw_dm = asyncio.run_coroutine_threadsafe(fetch_lifetime_dm_chat_users(primary_c), loop).result(timeout=60)
             dm_users = [
                 {
                     "uid": x["uid"],
@@ -2623,12 +2499,11 @@ def dm_start():
         if not target_grp:
             return redirect(url_for("dashboard", tab="5") + "&error=Target+GC+not+found")
 
-        raw_dm = asyncio.run_coroutine_threadsafe(
-            fetch_lifetime_dm_chat_users(c_start, target_grp["name"], target_grp["entity"]),
-            loop,
-        ).result(timeout=60)
-        dmcache = {x["uid"]: x for x in raw_dm}
-        app.config["_dm_users_cache"] = dmcache
+        dmcache = app.config.get("_dm_users_cache", {})
+        if not dmcache:
+            raw_dm = asyncio.run_coroutine_threadsafe(fetch_lifetime_dm_chat_users(c_start), loop).result(timeout=60)
+            dmcache = {x["uid"]: x for x in raw_dm}
+            app.config["_dm_users_cache"] = dmcache
 
         selected_chat_users = [dict(dmcache[int(uid)]) for uid in dmuids if int(uid) in dmcache]
         ST.reset(active_tab="5", mode_label="DM Chats -> Add to GC", step_total=len(selected_chat_users), start_slot=start_slot)
