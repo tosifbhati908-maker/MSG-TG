@@ -222,6 +222,23 @@ def db_mark_added_gc(user_id: int, username: str, target_gc: str):
     conn.close()
 
 
+def db_clear_added_gc():
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("DELETE FROM added_to_gc_users")
+    conn.commit()
+    conn.close()
+
+
+def db_ever_added_gc_count() -> int:
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM added_to_gc_users")
+    val = int(c.fetchone()[0] or 0)
+    conn.close()
+    return val
+
+
 def db_get_added_gc_ids(target_gc: str | None = None) -> set[int]:
     conn = get_db()
     c = conn.cursor()
@@ -428,6 +445,7 @@ class State:
                 "done_c2": done_c2,
                 "round_total": len(self.users),
                 "ever_sent": db_ever_sent_count(),
+                "ever_added_gc": db_ever_added_gc_count(),
                 "users": list(self.users),
                 "logs": list(self.logs),
             }
@@ -497,10 +515,17 @@ async def fetch_lifetime_dm_chat_users(
     target_gc_entity=None,
 ) -> list[dict]:
     """
-    Fetches ALL lifetime private DM chats (limit=None) so every person you have ever
-    chatted with in DMs appears in the list, excluding users already in `𝐍𝐀𝐑𝐔𝐓𝐎 𝐁𝐆𝐌𝐈 𝐆𝐂 🫀` / target GC.
+    Fetches ALL lifetime private DM chats (limit=None) in exact most-recent-chat order
+    so every person you have ever chatted with in DMs appears in the list according to
+    your recent chats, excluding users already in the DB added list / target GC.
     """
     dialogs = await client.get_dialogs(limit=None)
+    # Sort strictly by most recent chat message date (newest first)
+    dialogs = sorted(
+        dialogs,
+        key=lambda d: d.date.timestamp() if getattr(d, "date", None) else 0,
+        reverse=True,
+    )
     added_ids = db_get_added_gc_ids(target_gc)
     if target_gc_entity is not None:
         live_member_ids = await db_get_already_in_gc_ids(client, target_gc_entity)
@@ -1777,7 +1802,7 @@ DASHBOARD_HTML = BASE_HTML.replace(
       <div class="card">
         <div class="section-tag">TOOL 02 · LIFETIME DM CHATS BROADCAST</div>
         <h2>Total Lifetime Chats: <span class="info">{{ dm_users|length }}</span></h2>
-        <p class="hint" style="margin-bottom:10px">Aapke account ki <b>poori lifetime</b> ki sabhi private DM chats yahan load hain. Ek click mein sabko message bhej sakte hain.</p>
+        <p class="hint" style="margin-bottom:10px">Aapke account ki <b>recent chat ke hisab se</b> poori lifetime ki sabhi private DM chats yahan load hain. Ek click mein sabko message bhej sakte hain.</p>
 
         {% if not (me1 or me2) %}
           <div class="alert">Pehle Tab <b>5. Accounts</b> mein Telegram account connect karein.</div>
@@ -2032,7 +2057,7 @@ Hey {name}, @tosifnetworkgc 𝗝𝗢𝗜𝗡 𝗖𝗛𝗔𝗧 𝗚𝗥𝗢𝗨�
       <div class="card">
         <div class="section-tag">TOOL 05B · LIFETIME DM CHATS -> ADD TO GC</div>
         <h2>Add Lifetime DM Chat Users Into Target Group</h2>
-        <p class="hint" style="margin-bottom:10px">Poori lifetime ki saari DM chats ({{ dm_users|length }} users) read ho rahi hain taaki aap jinse baat kar chuke hain unhe select karke GC mein add kar sakein.</p>
+        <p class="hint" style="margin-bottom:10px">Recent chat ke hisab se poori lifetime ki saari DM chats ({{ dm_users|length }} users) read ho rahi hain. Reset button dabane par saved add history clear ho jayegi aur sabko dobara add kar payenge.</p>
         <form method="post" action="/dm/start">
           <input type="hidden" name="run_type" value="chat_to_gc">
           <input type="hidden" name="tab" value="5">
@@ -2085,7 +2110,8 @@ Hey {name}, @tosifnetworkgc 𝗝𝗢𝗜𝗡 𝗖𝗛𝗔𝗧 𝗚𝗥𝗢𝗨�
           </div>
 
           <div class="row" style="margin-top:14px">
-            <button class="btn btn-purple" style="width:100%" {% if not dm_users or not groups %}disabled{% endif %}>Add Selected Users to GC →</button>
+            <button class="btn btn-purple" style="flex:1" {% if not dm_users or not groups %}disabled{% endif %}>Add Selected Users to GC →</button>
+            <button type="submit" formaction="/dm/reset-gc-history?tab=5" formnovalidate class="btn btn-ghost btn-sm">Reset Added ({{ snap.ever_added_gc }})</button>
           </div>
         </form>
       </div>
@@ -2795,6 +2821,14 @@ def dm_stop():
 def dm_reset_history():
     tab = request.args.get("tab", "4")
     db_clear_messaged()
+    return redirect(url_for("dashboard", tab=tab))
+
+
+@app.route("/dm/reset-gc-history", methods=["GET", "POST"])
+@require_login
+def dm_reset_gc_history():
+    tab = request.args.get("tab", "5")
+    db_clear_added_gc()
     return redirect(url_for("dashboard", tab=tab))
 
 
